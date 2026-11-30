@@ -22,4 +22,18 @@ public static class RoomAccess
         if (b == userId) { otherUserId = a; return true; }
         return false;
     }
+
+    // Group chats use "group-{id}". Membership needs the database, see RoomAccessService.
+    public const string GroupRoomPrefix = "group-";
+
+    public static string GroupRoomId(long groupId) => $"{GroupRoomPrefix}{groupId}";
+
+    public static bool TryParseGroupRoom(string? roomId, out long groupId)
+    {
+        groupId = 0;
+        return roomId is not null
+            && roomId.StartsWith(GroupRoomPrefix, StringComparison.Ordinal)
+            && long.TryParse(roomId.AsSpan(GroupRoomPrefix.Length), out groupId)
+            && groupId > 0;
+    }
 }

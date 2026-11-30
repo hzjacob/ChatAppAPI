@@ -15,10 +15,12 @@ namespace ChatAppTest.Controllers
         private const string PublicBaseUrl = "https://chatapptest.fly.dev";
 
         private readonly Supabase.Client _supabase;
+        private readonly RoomAccessService _rooms;
 
-        public WebhookController(Supabase.Client supabase)
+        public WebhookController(Supabase.Client supabase, RoomAccessService rooms)
         {
             _supabase = supabase;
+            _rooms = rooms;
         }
 
         // POST api/webhook  { roomId, name }
@@ -33,7 +35,7 @@ namespace ChatAppTest.Controllers
             if (string.IsNullOrWhiteSpace(request.Name))
                 return BadRequest("Name is required.");
 
-            if (!RoomAccess.CanAccessRoom(request.RoomId, userId, out _))
+            if (!(await _rooms.CheckAsync(request.RoomId, userId)).Allowed)
                 return Forbid();
 
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -90,7 +92,7 @@ namespace ChatAppTest.Controllers
                 if (!Uri.TryCreate(request.Url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
                     return BadRequest("A valid https URL is required.");
 
-                if (!RoomAccess.CanAccessRoom(request.RoomId, userId, out _))
+                if (!(await _rooms.CheckAsync(request.RoomId, userId)).Allowed)
                     return Forbid();
 
                 var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));

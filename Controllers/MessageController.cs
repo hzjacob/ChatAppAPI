@@ -18,11 +18,13 @@ namespace ChatAppTest.Controllers
 
         private readonly Supabase.Client _supabase;
         private readonly WebhookQueue _webhookQueue;
+        private readonly RoomAccessService _rooms;
 
-        public MessageController(Supabase.Client supabase, WebhookQueue webhookQueue)
+        public MessageController(Supabase.Client supabase, WebhookQueue webhookQueue, RoomAccessService rooms)
         {
             _supabase = supabase;
             _webhookQueue = webhookQueue;
+            _rooms = rooms;
         }
 
         // The user ID and username come from the signed JWT, never from the request,
@@ -37,16 +39,28 @@ namespace ChatAppTest.Controllers
         // Narrows the query to the public room plus rooms that LOOK like the user's private rooms.
         // LIKE can over-match ("private-2-%" also matches "private-27-28"), so results must
         // always go through OnlyAccessible() as well.
-        private static List<IPostgrestQueryFilter> VisibleRoomsFilter(int userId) => new()
+        // groupRooms: the "group-{id}" rooms the user is a member of.
+        private static List<IPostgrestQueryFilter> VisibleRoomsFilter(int userId, IReadOnlyCollection<string> groupRooms)
         {
-            new QueryFilter("room_id", Operator.Equals, PublicRoomId),
-            new QueryFilter("room_id", Operator.Like, $"private-{userId}-%"),
-            new QueryFilter("room_id", Operator.Like, $"private-%-{userId}")
-        };
+            var filters = new List<IPostgrestQueryFilter>
+            {
+                new QueryFilter("room_id", Operator.Equals, PublicRoomId),
+                new QueryFilter("room_id", Operator.Like, $"private-{userId}-%"),
+                new QueryFilter("room_id", Operator.Like, $"private-%-{userId}")
+            };
+            if (groupRooms.Count > 0)
+                filters.Add(new QueryFilter("room_id", Operator.In, groupRooms.Cast<object>().ToList()));
+            return filters;
+        }
+
+        private async Task<HashSet<string>> GetGroupRoomsAsync(int userId) =>
+            (await _rooms.GetGroupIdsAsync(userId)).Select(GroupRoomId).ToHashSet();
 
         // Exact access check on every row, so a LIKE over-match never leaks someone else's chat.
-        private static IEnumerable<MessageDTO> OnlyAccessible(IEnumerable<Message> messages, int userId) =>
-            messages.Where(m => CanAccessRoom(m.RoomId, userId, out _)).Select(ToDto);
+        private static IEnumerable<MessageDTO> OnlyAccessible(IEnumerable<Message> messages, int userId, HashSet<string> groupRooms) =>
+            messages.Where(m => CanAccessRoom(m.RoomId, userId, out _)
+                             || (m.RoomId is not null && groupRooms.Contains(m.RoomId)))
+                    .Select(ToDto);
 
         private static MessageDTO ToDto(Message m) => new()
         {
@@ -67,10 +81,11 @@ namespace ChatAppTest.Controllers
 
             try
             {
+                var groupRooms = await GetGroupRoomsAsync(userId);
                 var result = await _supabase.From<Message>()
-                    .Or(VisibleRoomsFilter(userId))
+                    .Or(VisibleRoomsFilter(userId, groupRooms))
                     .Get();
-                return Ok(OnlyAccessible(result.Models, userId).ToList());
+                return Ok(OnlyAccessible(result.Models, userId, groupRooms).ToList());
             }
             catch (Exception ex)
             {
@@ -87,7 +102,8 @@ namespace ChatAppTest.Controllers
             if (string.IsNullOrWhiteSpace(message.Content))
                 return BadRequest("Message content is required.");
 
-            if (!CanAccessRoom(message.RoomId, userId, out var otherUserId))
+            var (allowed, otherUserId) = await _rooms.CheckAsync(message.RoomId, userId);
+            if (!allowed)
                 return Forbid();
 
             try
@@ -123,11 +139,12 @@ namespace ChatAppTest.Controllers
 
             try
             {
+                var groupRooms = await GetGroupRoomsAsync(userId);
                 var result = await _supabase.From<Message>()
                     .Filter("content", Operator.ILike, $"%{query}%")
-                    .Or(VisibleRoomsFilter(userId))
+                    .Or(VisibleRoomsFilter(userId, groupRooms))
                     .Get();
-                return Ok(OnlyAccessible(result.Models, userId).ToList());
+                return Ok(OnlyAccessible(result.Models, userId, groupRooms).ToList());
             }
             catch (Exception ex)
             {
@@ -172,7 +189,7 @@ namespace ChatAppTest.Controllers
             if (!TryGetCurrentUser(out var userId, out _))
                 return Unauthorized();
 
-            if (!CanAccessRoom(roomId, userId, out _))
+            if (!(await _rooms.CheckAsync(roomId, userId)).Allowed)
                 return Forbid();
 
             if (currentOffset < 0 || messagePageSize < 1 || messagePageSize > MaxPageSize)
@@ -204,7 +221,7 @@ namespace ChatAppTest.Controllers
             if (!TryGetCurrentUser(out var userId, out _))
                 return Unauthorized();
 
-            if (!CanAccessRoom(roomId, userId, out _))
+            if (!(await _rooms.CheckAsync(roomId, userId)).Allowed)
                 return Forbid();
 
             try
