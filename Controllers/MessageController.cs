@@ -34,13 +34,19 @@ namespace ChatAppTest.Controllers
             return int.TryParse(idClaim, out userId) && username.Length > 0;
         }
 
-        // Filter for every room the user may read: the public room plus their own private rooms.
+        // Narrows the query to the public room plus rooms that LOOK like the user's private rooms.
+        // LIKE can over-match ("private-2-%" also matches "private-27-28"), so results must
+        // always go through OnlyAccessible() as well.
         private static List<IPostgrestQueryFilter> VisibleRoomsFilter(int userId) => new()
         {
             new QueryFilter("room_id", Operator.Equals, PublicRoomId),
             new QueryFilter("room_id", Operator.Like, $"private-{userId}-%"),
             new QueryFilter("room_id", Operator.Like, $"private-%-{userId}")
         };
+
+        // Exact access check on every row, so a LIKE over-match never leaks someone else's chat.
+        private static IEnumerable<MessageDTO> OnlyAccessible(IEnumerable<Message> messages, int userId) =>
+            messages.Where(m => CanAccessRoom(m.RoomId, userId, out _)).Select(ToDto);
 
         private static MessageDTO ToDto(Message m) => new()
         {
@@ -64,7 +70,7 @@ namespace ChatAppTest.Controllers
                 var result = await _supabase.From<Message>()
                     .Or(VisibleRoomsFilter(userId))
                     .Get();
-                return Ok(result.Models.Select(ToDto).ToList());
+                return Ok(OnlyAccessible(result.Models, userId).ToList());
             }
             catch (Exception ex)
             {
@@ -121,7 +127,7 @@ namespace ChatAppTest.Controllers
                     .Filter("content", Operator.ILike, $"%{query}%")
                     .Or(VisibleRoomsFilter(userId))
                     .Get();
-                return Ok(result.Models.Select(ToDto).ToList());
+                return Ok(OnlyAccessible(result.Models, userId).ToList());
             }
             catch (Exception ex)
             {
